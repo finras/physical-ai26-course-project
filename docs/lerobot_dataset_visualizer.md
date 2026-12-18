@@ -95,6 +95,10 @@ verification columns (`object_position.*`, `lighting.*`, `object_color.*`) are
 not displayed; they are checked with
 [Data Verification](data_verification.md).
 
+For `HappyEvan/cup-v0`, see the [per-episode numerical summary and complete
+Rerun export](cup_v0_inspection.md), including object positions, lighting,
+colors, gripper events, and synchronized camera videos.
+
 ## 4. Common issues
 
 **Background**

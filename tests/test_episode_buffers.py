@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -56,7 +58,7 @@ def test_interleaved_envs_save_in_finish_order_and_failed_ones_leave_nothing(tmp
     dataset.finalize()
 
     assert not list(root.rglob("*.png"))  # temporary frames removed after encoding
-    loaded = lerobot_dataset.LeRobotDataset("test/multi_env", root=root)
+    loaded = lerobot_dataset.LeRobotDataset("test/multi_env", root=root, video_backend="pyav")
     assert loaded.meta.total_episodes == 3 and loaded.meta.total_frames == 4 + 5 + 2
     episodes = np.asarray(loaded.hf_dataset["episode_index"])
     states = np.stack(loaded.hf_dataset["observation.state"])
@@ -78,3 +80,43 @@ def test_discard_all_removes_unsaved_images(tmp_path: Path) -> None:
     buffers.discard_all()
     assert not list((root / "images").rglob("*.png"))
     assert buffers.frames(0) == buffers.frames(3) == 0
+
+
+def test_each_save_is_readable_before_shutdown_and_next_save_preserves_previous(tmp_path):
+    root = tmp_path / "ds"
+    buffers = EpisodeBuffers(make_dataset(root))
+    for episode in range(3):
+        for step in range(3):
+            buffers.add_frame(0, frame(episode, step, "t"))
+        assert buffers.save(0)
+        loaded = lerobot_dataset.LeRobotDataset("test/multi_env", root=root, video_backend="pyav")
+        assert loaded.meta.total_episodes == episode + 1
+        assert len(loaded) == 3 * (episode + 1)
+        states = np.stack(loaded.hf_dataset["observation.state"])
+        assert list(states[:, 0]) == [i for i in range(episode + 1) for _ in range(3)]
+        assert loaded[-1]["observation.images.front"].shape == (3, 64, 64)
+
+
+def test_saved_episodes_survive_hard_exit_during_next_attempt(tmp_path):
+    root = tmp_path / "crashed"
+    code = '''
+import importlib.util, os, sys
+import numpy as np
+from pathlib import Path
+from lerobot.datasets.lerobot_dataset import LeRobotDataset
+spec=importlib.util.spec_from_file_location("buffers",sys.argv[1])
+module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+features={"observation.state":{"dtype":"float32","shape":(2,),"names":None}}
+dataset=LeRobotDataset.create("test/checkpoint",fps=10,features=features,root=Path(sys.argv[2]))
+buffers=module.EpisodeBuffers(dataset)
+for episode in range(2):
+ for step in range(3):
+  buffers.add_frame(0,{"observation.state":np.array([episode,step],dtype=np.float32),"task":"t"})
+ assert buffers.save(0)
+buffers.add_frame(0,{"observation.state":np.array([99,0],dtype=np.float32),"task":"t"})
+os._exit(0)
+'''
+    subprocess.run([sys.executable, "-c", code, str(_spec.origin), str(root)], check=True, timeout=60)
+    loaded = lerobot_dataset.LeRobotDataset("test/checkpoint", root=root)
+    assert loaded.meta.total_episodes == 2 and len(loaded) == 6
+    assert list(loaded.hf_dataset["index"]) == list(range(6))

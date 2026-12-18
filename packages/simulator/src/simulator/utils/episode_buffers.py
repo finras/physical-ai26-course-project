@@ -11,6 +11,9 @@ index (``TEMP_EPISODE_INDEX + env_id``). ``save(env_id)`` gives the episode the
 dataset's next index, moves its images there, and saves it; ``discard(env_id)``
 drops it with its images. Environments therefore finish and save in any
 order, and a failed episode in one environment leaves the others untouched.
+Each successful save closes the data and episode-metadata writers, then reloads
+local metadata so subsequent saves append fresh files without overwriting old
+ones. This checkpoints accepted demonstrations independently of later attempts.
 
 Only needs ``lerobot``; IsaacLab is not imported, so this is testable on the host.
 """
@@ -77,6 +80,14 @@ class EpisodeBuffers:
         buffer["episode_index"] = index
         dataset.episode_buffer = buffer
         dataset.save_episode(parallel_encoding=False)
+        # save_episode() leaves data writers open and buffers episode metadata.
+        # Checkpoint each accepted demo before reporting it saved, so a later
+        # interrupted/failed attempt cannot strand earlier demos without footers.
+        dataset.finalize()
+        dataset.meta = type(dataset.meta)(repo_id=dataset.repo_id, root=dataset.root)
+        # Re-enter LeRobot's resume path on the next save. Reusing a closed
+        # writer's last file index would overwrite that finalized Parquet file.
+        dataset.latest_episode = None
         return True
 
     def discard(self, env_id: int) -> None:

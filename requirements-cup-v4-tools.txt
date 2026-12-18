@@ -1,0 +1,4 @@
+# RDF tools used by the cup-v4 verification workflow. Installed into a local
+# --target directory; the simulator's NumPy, PyTorch and LeRobot are inherited.
+rdflib==7.6.0
+pyshacl==0.40.1

@@ -28,6 +28,8 @@ import os
 import signal
 import time
 
+from collection_config import apply_collection_config, cup_motion_summary, first_frame_in_ranges, load_collection_config
+
 from isaaclab.app import AppLauncher
 
 parser = argparse.ArgumentParser(description="State machine data generation for LeIsaac tasks.")
@@ -50,9 +52,19 @@ parser.add_argument("--quality", action="store_true", help="Whether to enable qu
 parser.add_argument("--use_lerobot_recorder", action="store_true", help="Whether to use lerobot recorder.")
 parser.add_argument("--lerobot_dataset_repo_id", type=str, default=None, help="Lerobot Dataset repository ID.")
 parser.add_argument("--lerobot_dataset_fps", type=int, default=60, help="Lerobot Dataset frames per second (one frame per env.step at 60 Hz).")
+parser.add_argument(
+    "--collection_config", type=str,
+    help="JSON with absolute object_position XY ranges and target_successes. Requires single-env LeRobot recording; "
+         "stops at the saved-success target (including resume), or fails after --num_demos attempts this invocation.",
+)
 
 AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
+collection_config = load_collection_config(args_cli.collection_config) if args_cli.collection_config else None
+if collection_config and (not args_cli.record or not args_cli.use_lerobot_recorder or args_cli.num_envs != 1):
+    parser.error("--collection_config requires --record --use_lerobot_recorder --num_envs 1.")
+if collection_config and not args_cli.lerobot_dataset_repo_id:
+    parser.error("--collection_config requires --lerobot_dataset_repo_id.")
 
 app_launcher_args = vars(args_cli)
 app_launcher = AppLauncher(app_launcher_args)
@@ -202,6 +214,8 @@ def _on_episode_done(
     resume_recorded_demo_count,
     current_recorded_demo_count,
     start_record_state,
+    collection=None,
+    success_term=None,
 ):
     """Handle end-of-episode logic.
 
@@ -209,17 +223,46 @@ def _on_episode_done(
     success per env as a list of bools).
     """
     total_episodes = len(episodes)
+    rejection_reasons = {}
 
     try:
         success_mask = sm.success_mask(env).bool()
     except Exception as e:
         print("Success check failed:", e)
         success_mask = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+    if collection is not None:
+        # The state machine's own cup check only tests XY within 5 cm. Targeted
+        # demonstrations must also satisfy the task's stricter XY/Z criterion.
+        state_machine_results = success_mask.tolist()
+        task_mask = success_term.func(env, **success_term.params).bool()
+        success_mask &= task_mask
+        task_results = task_mask.tolist()
+        for env_id in range(env.num_envs):
+            buffer = env.recorder_manager._buffers._buffers.get(env_id)
+            position_ok = first_frame_in_ranges(buffer, collection["object_position"])
+            if not position_ok:
+                success_mask[env_id] = False
+            checks = {
+                "state_machine": state_machine_results[env_id],
+                "task_geometry": task_results[env_id],
+                "initial_position": position_ok,
+            }
+            rejection_reasons[env_id] = [name for name, passed in checks.items() if not passed]
+            print(f"[Collection check] env={env_id} " + " ".join(
+                f"{name}={'PASS' if passed else 'FAIL'}" for name, passed in checks.items()
+            ))
+            motion = cup_motion_summary(buffer)
+            if motion is not None:
+                print(f"[Cup motion] env={env_id} {motion}")
     successes = success_mask.tolist()
     success = any(successes)
 
     if env.num_envs == 1:
-        print("Episode success!" if success else "Episode failed!")
+        if success:
+            print("Episode success!")
+        else:
+            reason = f" rejected_by={','.join(rejection_reasons[0])}" if 0 in rejection_reasons else ""
+            print(f"Episode failed!{reason}")
     else:
         print(f"Round done: {sum(successes)}/{env.num_envs} envs succeeded "
               f"(envs {[i for i, ok in enumerate(successes) if ok]}).")
@@ -254,6 +297,14 @@ def _on_episode_done(
     sm.reset()
     auto_terminate(env, False)
 
+    if collection is not None:
+        # Read AFTER reset: its recorder hook is what actually saves the episode.
+        current_recorded_demo_count = env.recorder_manager._dataset_file_handler.get_num_episodes()
+        target = collection["target_successes"]
+        print(f"[Collection] Saved {current_recorded_demo_count}/{target} successful demonstrations.")
+        if current_recorded_demo_count >= target:
+            return next_episode_idx, current_recorded_demo_count, start_record_state, True, successes
+
     # This round ran episodes next_episode_idx .. next_episode_idx + num_envs - 1.
     if next_episode_idx + env.num_envs - 1 >= total_episodes:
         print(f"Completed all {total_episodes} episodes. Exiting the app.")
@@ -282,6 +333,13 @@ def main():
     # Same action space, gravity and gripper settings as scripts/rollout.py.
     env_cfg.use_teleop_device(device)
     env_cfg.seed = args_cli.seed if args_cli.seed is not None else int(time.time())
+    success_term = None
+    if collection_config is not None:
+        apply_collection_config(env_cfg, collection_config)
+        success_term = getattr(env_cfg.terminations, "success", None)
+        if success_term is None:
+            raise ValueError("Targeted collection requires a task success termination term.")
+        print(f"[Collection] {args_cli.collection_config}: {collection_config}")
 
     if args_cli.num_demos <= 0:
         raise ValueError("--num_demos must be greater than 0.")
@@ -314,7 +372,14 @@ def main():
         print(f"Resume recording from existing dataset file with {resume_recorded_demo_count} demonstrations.")
     current_recorded_demo_count = resume_recorded_demo_count
 
-    next_episode_idx = min(resume_recorded_demo_count, len(episodes))
+    if collection_config and resume_recorded_demo_count >= collection_config["target_successes"]:
+        print(f"[Collection] Already saved {resume_recorded_demo_count} demonstrations; target met.")
+        env.recorder_manager.finalize()
+        env.close()
+        simulation_app.close()
+        return
+
+    next_episode_idx = 0 if collection_config else min(resume_recorded_demo_count, len(episodes))
     if next_episode_idx >= len(episodes):
         print(f"Resume count {next_episode_idx} ≥ total episodes {len(episodes)}; nothing to do.")
         env.close()
@@ -353,6 +418,8 @@ def main():
                         resume_recorded_demo_count,
                         current_recorded_demo_count,
                         start_record_state,
+                        collection=collection_config,
+                        success_term=success_term,
                     )
                     for success in successes:
                         if success:
@@ -394,6 +461,7 @@ def main():
         print(f"\n[ERROR] An error occurred: {e}\n")
         traceback.print_exc()
         print("[INFO] Cleaning up resources...")
+        raise
     finally:
         signal.signal(signal.SIGINT, original_sigint_handler)
         if args_cli.record and hasattr(env.recorder_manager, "finalize"):
@@ -402,6 +470,11 @@ def main():
         simulation_app.close()
 
     print(f"Successful episodes: {success_ID}")
+    if collection_config and current_recorded_demo_count < collection_config["target_successes"]:
+        raise RuntimeError(
+            f"Collection incomplete: saved {current_recorded_demo_count}/{collection_config['target_successes']} "
+            "successful demonstrations. Resume the same cell/dataset with --resume to continue."
+        )
 
 
 if __name__ == "__main__":

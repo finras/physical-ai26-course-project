@@ -96,6 +96,177 @@ environment is then judged on its own: the round prints
 More environments record faster until the GPU is full; each one renders its
 own cameras.
 
+### 2.1 Target cup-v3's two missing position cells
+
+The comparison with `outputs/rollout/20261217-003718.jsonl` under
+`my_specs/object_pose_eval.ttl` found two missing blue-cup cells. Their collection
+settings are in `my_specs/collection/cup_v3_cell_0_2.json` and
+`my_specs/collection/cup_v3_cell_1_2.json`. Coordinates below are absolute,
+env-local metres. Sampling stays 5 mm inside each cell boundary to allow for
+settling before the first recorded frame.
+
+| Blue-cup cell | Collection x | Collection y | Target saved successes |
+|---|---|---|---|
+| `(0, 2)` | 8.805000–8.861667 | 6.518333–6.575000 | 5 |
+| `(1, 2)` | 8.871667–8.928333 | 6.518333–6.575000 | 1 |
+
+Pink-cup positions vary over x=9.005–9.195, y=6.385–6.575; the existing
+minimum-distance reset event is preserved (0.11 m). Camera, robot, light and
+action settings follow the recording task configuration.
+
+From the repository root, in the **simulator shell** (the existing Isaac Lab
+container, or `source scripts/sim_env.sh` if the host simulator is installed):
+
+```bash
+bash scripts/datagen/collect_cup_v3_gaps.sh
+```
+
+Use `--dry-run` to print both commands without starting the simulator. The
+script sets `HF_LEROBOT_HOME` to this repository's `datasets/` and writes two
+new local datasets: `HappyEvan/cup-v3-gap-0_2` and `HappyEvan/cup-v3-gap-1_2`.
+Existing cup-v3 data is not modified. Run the same command again after an
+interruption; existing cell datasets are resumed, and their saved episodes
+count toward their respective targets. Resume only the same cell configuration
+with the same cell dataset.
+
+If the previous recording saved zero episodes, LeRobot cannot resume the
+initialization-only directory and may instead query the Hub, producing
+`Repository Not Found ... /refs` for this local dataset. After the previous
+process has stopped, rerun the launcher: it preserves such an empty directory
+as `<dataset>.empty-backup-<unique-id>` and starts a fresh local recording.
+Datasets with saved episodes still use `--resume`. Conflicting recorded files
+with zero episode counts cause an error and are left untouched. `--dry-run`
+reports the planned backup without moving anything. No Hub repository or login
+is required to create these local recordings.
+
+For repeated motion failures, run `bash scripts/datagen/collect_cup_v3_gaps.sh --gui`
+to watch the grasp, lift, transfer and release. Stop the previous process first.
+Ctrl+C in the launcher's terminal stops the whole two-cell collection and
+returns status 130 after the active recorder cleans up. It does not start the
+next cell, even when the recorder itself exits with status 0 after cleanup.
+
+`--collection_config` changes the generator's stopping rule: `target_successes`
+is the target **total saved episodes**, including resumed episodes. Only
+episodes that satisfy both the state machine and the task's success check
+(cup task: absolute XY offsets ≤0.02 m and z difference 0.08–0.10 m), whose
+first recorded positions are inside the configured ranges, are saved. The
+count is checked after the reset hook exports the episode. This mode requires
+`--record --use_lerobot_recorder --num_envs 1`.
+
+Each attempt prints `[Collection check] env=0 state_machine=PASS
+task_geometry=PASS initial_position=PASS`. A `FAIL` identifies the rejected
+condition: the state machine's XY check, the task's stricter XY/Z check, or
+the first recorded positions falling outside the requested collection ranges.
+Inspect this line when attempts repeatedly fail; increasing the attempt limit
+does not resolve a consistently failing condition.
+`[Cup motion]` also reports the blue cup's maximum root-height increase from
+the first recorded frame (`max_lift_cm`) and the final blue-minus-pink XYZ
+offset (`final_delta_cm`). These are measurements, not an automatic failure
+classification: use them with the visible motion to identify the failing phase.
+For single-environment targeted collection, the failure line also reports
+`rejected_by=state_machine,task_geometry,initial_position`, listing only the
+checks that failed. A geometrically correct final stack can still be rejected
+if its first recorded positions were outside the requested ranges.
+
+The cup controller samples a grasp pose 8 cm above the settled blue cup's
+root at approach entry and holds that pose while closing. Moving waypoints
+use a smooth trajectory followed by a settling hold for the last 35% of each
+phase. Transfer and placement compensate the measured hand-to-cup offset,
+refreshing it after transfer before descending. The hand releases with the
+blue cup's root 10 cm above the pink cup's root, a small clearance above the
+natural seated height (about 9.2 cm), so gravity seats the cup after opening.
+The descent takes 170 steps to reduce placement speed and allow settling.
+The downward grasp heading is fixed per episode without random yaw jitter.
+The hand stays still for 60 steps while opening, then retreats vertically.
+The eight phases total 1160 control steps (19.33 simulated seconds at 60 Hz).
+Record the controller version alongside a new dataset to track changes in
+the demonstration motion.
+
+Each invocation allows up to 200 attempts per cell (`--num_demos 200`), ending
+early when the target is met. Failure to reach the target exits with an error;
+the launcher stops there so an incomplete first cell is not reported as
+complete. Successful episodes already written can be resumed. The two new
+datasets must subsequently be merged with cup-v3 and reverified before training
+on the combined data; collecting them alone does not update the cup-v3 store.
+
+### 2.2 Merge the completed gap datasets into cup-v4
+
+Wait for both collection processes to finish and close their dataset writers.
+Run the following in the **general environment**, from the repository root:
+
+```bash
+# Optional: check saved counts, first-frame positions, media and compatible features.
+bash scripts/build_cup_v4.sh --check-only
+
+# Merge, ingest, verify and compare in sequence.
+bash scripts/build_cup_v4.sh
+```
+
+The launcher selects an available Python with the required packages, trying
+`.venv/bin/python`, then `python` and `python3` on PATH. This also supports the
+Isaac Lab container, where `.venv` is mounted empty and Python is installed
+system-wide. It imports the local verification package directly from this
+checkout. Set `GENERAL_PYTHON=/path/to/python` to select a specific interpreter;
+an invalid override fails rather than falling back. Check just the environment
+with `bash scripts/build_cup_v4.sh --check-env`. Isaac Sim is not needed.
+If the container reports missing `rdflib` and `pyshacl`, run:
+
+```bash
+bash scripts/setup_cup_v4_tools.sh
+bash scripts/build_cup_v4.sh
+```
+
+The setup installs the pinned RDF tools and their dependencies into
+`outputs/cup-v4-tools/site-packages`, which this launcher adds to its own
+`PYTHONPATH`. It uses the existing interpreter and existing simulator libraries;
+it does not install packages into the container's global Python or change its
+NumPy, PyTorch or LeRobot. The setup requires package-download access; use
+`bash scripts/setup_cup_v4_tools.sh --dry-run` to print the install command.
+
+The sources are `datasets/HappyEvan/cup-v3`, `cup-v3-gap-0_2` and
+`cup-v3-gap-1_2`; the new dataset is `datasets/HappyEvan/cup-v4`. At the minimum
+collection targets, the expected total is **112 + 5 + 1 = 118 episodes**.
+
+The merge refuses incomplete sources, fewer than 5/1 saved gap episodes, gap
+episodes outside the configured ranges, incompatible features/FPS/robot types,
+or an existing cup-v4 destination. LeRobot's `aggregate_datasets` remaps episode
+and task indices and video timestamps. The new dataset is built in a temporary
+directory, checked against the source episode/frame totals, and then moved to
+cup-v4. Source datasets are retained. A `merge_manifest.json` records the
+source order and counts. More than 5/1 valid gap episodes are all retained.
+
+The exact store commands used by the launcher are:
+
+```bash
+.venv/bin/python scripts/store.py ingest --dataset datasets/HappyEvan/cup-v4
+
+.venv/bin/python scripts/store.py verify \
+    --store stores/cup-v4 --spec my_specs/object_pose_eval.ttl \
+    --format text --json stores/cup-v4/verification.json
+
+.venv/bin/python scripts/store.py compare \
+    --store stores/cup-v4 --spec my_specs/object_pose_eval.ttl \
+    --rollout-log outputs/rollout/20261217-003718.jsonl \
+    --format text --json stores/cup-v4/comparison_20261217-003718.json
+```
+
+If cup-v4 has already been merged, rerun only the store workflow with
+`bash scripts/build_cup_v4.sh --verify-only`. The launcher writes the comparison
+even if verification finds missing coverage, then returns a nonzero exit status
+if either step failed. Four existing out-of-area cup-v3 positions may still
+produce warnings; this workflow does not use `--strict`.
+
+With at least 5/1 in-range gap episodes, the expected blue-cup counts (rows in
+ascending y, columns in ascending x) are `[[7,19,17],[9,18,23],[5,5,12]]`;
+both cups should meet 9/9 cells and all 50 old rollout placements should be
+covered on the object-position axis. These are expectations until the actual
+merge and verification run.
+
+The comparison will retain the **training-dataset mismatch warning**, because
+the old rollout used a cup-v3-trained policy. It answers whether cup-v4 now
+covers those old initial positions; it does not measure performance of a policy
+trained on cup-v4. Retrain and run a fresh rollout for that measurement.
+
 ## 3. Record with keyboard teleoperation
 
 **Required** when keyboard teleoperation is used.
@@ -212,12 +383,17 @@ Behavior that affects recording:
 - An episode is written at the next reset if it is marked successful, and
   dropped otherwise. Every environment is recorded into its own buffer, and
   episodes are numbered in the order they are written.
+- Each accepted episode is checkpointed before it is reported saved: the data
+  and episode-metadata writers are closed, including their Parquet footers.
+  The next save starts fresh files using the finalized local metadata.
 - The dataset goes to `datasets/${HF_USER}/<repo_name>`. If that folder
   already exists, recording stops with `FileExistsError`; `--resume` appends to
   it instead, with the same task and `fps`. Copying the folder first protects
   the existing episodes from a failed session.
-- The dataset is closed when the script ends, including after Ctrl+C. A
-  process killed with `kill -9` leaves a dataset that cannot be loaded.
+- The dataset is also closed when the script ends, including after Ctrl+C.
+  A forced termination during a save can still leave that save incomplete;
+  earlier checkpointed episodes remain finalized. The gap launcher checks
+  local Parquet footers before starting the simulator.
 
 Columns written in addition to the
 [rollout features](rollout.md#4-policy-input-and-output-contract)
@@ -248,7 +424,7 @@ each column is described on the axis pages:
 | `LeRobot not found. Using GenericDataRecorder.` followed by an `AttributeError` | LeRobot cannot be imported in the simulator environment | Reinstall it with `make install-sim`, or rebuild the container image |
 | `ERROR_INCOMPATIBLE_DRIVER`, `Failed to create any GPU devices`, or `libGLU.so.1` missing at start (new cloud VM) | The host lacks the Vulkan/OpenGL libraries or the NVIDIA EGL vendor file | `bash scripts/setup_brev_host.sh` ([Getting Started §3.4](getting_started.md#34-launch-the-simulator)) |
 | Stops after the `pink_cup` mass warning, one CPU core at 100%, no error; Kit log has `omni.physx handle on CUDA lib is (nil)` or `GPU solver pipeline failed` | The `libcuda.so` link is missing, so PhysX runs on the CPU | `bash scripts/setup_brev_host.sh`, then start again |
-| Dataset will not load / Parquet footer error | The script was killed before it closed the dataset | Stop with Ctrl+C; record a corrupted dataset again under a new id |
+| Dataset will not load / Parquet footer error | An interrupted writer left its last file unfinished | Preserve a full copy and recover the unfinished shard and its episode metadata before resuming. `scripts/datagen/parquet_recovery.py` supports the recorder's single-dictionary/single-data-page v1 layout and writes only to a separate output file. |
 | Missing `object_position.*`, `lighting.*` or `object_color.*` columns | Recorded without `--use_lerobot_recorder`, or the task does not list the light in `recorded_light_names` or the object in `object_references` | Record again with the option and the lists set |
 | Camera errors or missing images | Started without `--enable_cameras` | Add the option |
 | Most state-machine attempts fail | Changed task settings or state-machine constants | Watch a run with the GUI and without `--record`; compare the failing phase with the constants |

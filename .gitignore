@@ -42,3 +42,5 @@ stores/*
 # Private external task files
 private_tasks/*
 !private_tasks/.gitkeep
+
+.venv-verify/

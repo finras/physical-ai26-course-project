@@ -40,12 +40,16 @@ _MAX_ROT_DELTA = 0.08
 _IK_DLS_LAMBDA = 0.01
 
 _HOVER_Z_OFFSET = 0.15
+# These are panda_hand targets. Lower the pads onto the cup body rather than
+# pinching its edge; keep the same latched pose throughout gripper closure.
 _GRASP_Z_OFFSET = 0.08
 _LIFT_Z_OFFSET = 0.25
-_RELEASE_Z_OFFSET = 0.09
+# Release above the natural seated height (~9.2 cm), allowing the cup to settle
+# under gravity instead of driving the closed gripper into the supporting cup.
+_RELEASE_Z_OFFSET = 0.10
 _GRIPPER_DOWN_ROLL_W = math.pi
 _GRIPPER_DOWN_PITCH_W = 0.0
-_GRIPPER_DOWN_YAW_OFFSET_RANGE = (-0.15, 0.15)
+_GRIPPER_DOWN_YAW_OFFSET_RANGE = (0.0, 0.0)
 
 _SUCCESS_X_RANGE = (-0.05, 0.05)
 _SUCCESS_Y_RANGE = (-0.05, 0.05)
@@ -108,7 +112,7 @@ class CupStackingStateMachine(StateMachineBase):
     returning actions.
     """
 
-    MAX_STEPS: int = 720
+    MAX_STEPS: int = 1200
 
     def __init__(self) -> None:
         self._step_count: int = 0
@@ -121,21 +125,27 @@ class CupStackingStateMachine(StateMachineBase):
         self._rest_ee_pos_w: torch.Tensor | None = None
         self._rest_joint_pos: torch.Tensor | None = None
         self._home_start_pos: torch.Tensor | None = None
+        self._blue_hover_target_w: torch.Tensor | None = None
+        self._blue_grasp_target_w: torch.Tensor | None = None
         self._blue_lift_target_w: torch.Tensor | None = None
         self._pink_above_target_w: torch.Tensor | None = None
         self._pink_stack_target_w: torch.Tensor | None = None
         self._pink_retreat_target_w: torch.Tensor | None = None
         self._gripper_down_yaw_w: torch.Tensor | None = None
         self._gripper_down_yaw_offset_w: torch.Tensor | None = None
+        self._motion_phase: int = -1
+        self._phase_start_pos_w: torch.Tensor | None = None
+        self._hand_cup_offset_w: torch.Tensor | None = None
         self._event: int = 0
         self._events_dt = [
-            160,  # Phase 0: Move above the blue cup
-            80,  # Phase 1: Approach down to the blue cup
-            20,  # Phase 2: Close gripper to grasp
-            100,  # Phase 3: Lift blue cup upward
-            120,  # Phase 4: Move blue cup above the pink cup
-            40,  # Phase 5: Lower/place and release
-            80,  # Phase 6: Move up and away
+            240,  # Phase 0: Move above the blue cup
+            140,  # Phase 1: Approach down to the blue cup
+            60,  # Phase 2: Hold grasp height while closing the gripper
+            160,  # Phase 3: Lift blue cup to a fixed height
+            240,  # Phase 4: Move blue cup above the pink cup
+            170,  # Phase 5: Descend gently to a release clearance above the stack
+            60,  # Phase 6: Open the gripper while holding the hand still
+            90,  # Phase 7: Retreat vertically after releasing the cup
         ]
 
     # ------------------------------------------------------------------
@@ -205,6 +215,15 @@ class CupStackingStateMachine(StateMachineBase):
         num_envs = env.num_envs
         step = self._step_count
 
+        if self._motion_phase != self._event:
+            self._motion_phase = self._event
+            self._phase_start_pos_w = self._ee_pos_w(robot).clone()
+            if self._event in (4, 5):
+                # Compensate the actual grasp offset instead of assuming the
+                # cup is perfectly centred under panda_hand. Refresh after
+                # transfer as well: a stale vertical offset can press it down.
+                self._hand_cup_offset_w = self._phase_start_pos_w - blue_cup_pos_w
+
         if step == 0:
             if self._event == 0:
                 self._initial_ee_pos_w = self._ee_pos_w(robot).clone()
@@ -222,50 +241,85 @@ class CupStackingStateMachine(StateMachineBase):
             target_pos_w, gripper_cmd = self._phase_move_above_pink(pink_cup_pos_w, num_envs, device)
         elif self._event == 5:
             target_pos_w, gripper_cmd = self._phase_lower_to_release(pink_cup_pos_w, num_envs, device)
+        elif self._event == 6:
+            target_pos_w, gripper_cmd = self._phase_release(pink_cup_pos_w, num_envs, device)
         else:
             target_pos_w, gripper_cmd = self._phase_lift_away(pink_cup_pos_w, num_envs, device)
 
+        if self._event not in (2, 6):
+            target_pos_w = self._smooth_phase_target(target_pos_w)
         return self._joint_position_franka_action(env, target_pos_w, target_quat_w, gripper_cmd)
 
+    def _smooth_phase_target(self, target_pos_w):
+        """Ease into each waypoint, then hold it for the last 35% of the phase."""
+        if self._phase_start_pos_w is None:
+            return target_pos_w
+        motion_steps = max(int(self._events_dt[self._event] * 0.65), 1)
+        t = min((self._step_count + 1) / motion_steps, 1.0)
+        blend = t * t * t * (10.0 + t * (-15.0 + 6.0 * t))
+        return self._phase_start_pos_w + blend * (target_pos_w - self._phase_start_pos_w)
+
     def _phase_move_above_target(self, blue_cup_pos_w, num_envs, device):
-        target_pos_w = blue_cup_pos_w.clone()
-        target_pos_w[:, 2] += _HOVER_Z_OFFSET
-        if self._initial_ee_pos_w is not None:
-            denom = max(self._events_dt[0] - 1, 1)
-            alpha = min(self._step_count / denom, 1.0)
-            target_pos_w = (1.0 - alpha) * self._initial_ee_pos_w + alpha * target_pos_w
-        return target_pos_w, _constant_gripper(num_envs, device, _GRIPPER_OPEN)
+        if self._blue_hover_target_w is None:
+            self._blue_hover_target_w = blue_cup_pos_w.clone()
+            self._blue_hover_target_w[:, 2] += _HOVER_Z_OFFSET
+        return self._blue_hover_target_w, _constant_gripper(num_envs, device, _GRIPPER_OPEN)
 
     def _phase_approach_blue(self, blue_cup_pos_w, num_envs, device):
-        target_pos_w = blue_cup_pos_w.clone()
-        target_pos_w[:, 2] += _GRASP_Z_OFFSET
-        return target_pos_w, _constant_gripper(num_envs, device, _GRIPPER_OPEN)
+        return self._grasp_target(blue_cup_pos_w), _constant_gripper(num_envs, device, _GRIPPER_OPEN)
+
+    def _grasp_target(self, blue_cup_pos_w):
+        if self._blue_grasp_target_w is None:
+            self._blue_grasp_target_w = blue_cup_pos_w.clone()
+            self._blue_grasp_target_w[:, 2] += _GRASP_Z_OFFSET
+        return self._blue_grasp_target_w
 
     def _phase_grasp_blue(self, blue_cup_pos_w, num_envs, device):
-        target_pos_w = blue_cup_pos_w.clone()
-        return target_pos_w, _constant_gripper(num_envs, device, _GRIPPER_CLOSE)
+        # Hold the approach pose. Following a cup nudged by closing fingers
+        # introduces lateral motion precisely while the grasp is forming.
+        return self._grasp_target(blue_cup_pos_w), _constant_gripper(num_envs, device, _GRIPPER_CLOSE)
 
     def _phase_lift_blue(self, blue_cup_pos_w, num_envs, device):
-        target_pos_w = blue_cup_pos_w.clone()
-        target_pos_w[:, 2] += _LIFT_Z_OFFSET
-        return target_pos_w, _constant_gripper(num_envs, device, _GRIPPER_CLOSE)
+        # The cup moves with the hand once grasped. Recomputing cup_z + offset
+        # every step would make the lift goal keep rising with the cup.
+        if self._blue_lift_target_w is None:
+            self._blue_lift_target_w = blue_cup_pos_w.clone()
+            self._blue_lift_target_w[:, 2] += _LIFT_Z_OFFSET
+            if self._phase_start_pos_w is not None:
+                self._blue_lift_target_w[:, :2] = self._phase_start_pos_w[:, :2]
+        return self._blue_lift_target_w, _constant_gripper(num_envs, device, _GRIPPER_CLOSE)
 
     def _phase_move_above_pink(self, pink_cup_pos_w, num_envs, device):
-        target_pos_w = pink_cup_pos_w.clone()
-        target_pos_w[:, 2] += _LIFT_Z_OFFSET
-        #target_pos_w[:, 1] += 0.01 # +y 1cm
-        return target_pos_w, _constant_gripper(num_envs, device, _GRIPPER_CLOSE)
+        if self._pink_above_target_w is None:
+            self._pink_above_target_w = pink_cup_pos_w.clone()
+            self._pink_above_target_w[:, 2] += _LIFT_Z_OFFSET
+            if self._hand_cup_offset_w is not None:
+                self._pink_above_target_w[:, :2] += self._hand_cup_offset_w[:, :2]
+        return self._pink_above_target_w, _constant_gripper(num_envs, device, _GRIPPER_CLOSE)
 
     def _phase_lower_to_release(self, pink_cup_pos_w, num_envs, device):
-        target_pos_w = pink_cup_pos_w.clone()
-        target_pos_w[:, 2] += _RELEASE_Z_OFFSET
-        #target_pos_w[:, 1] += 0.01 # +y 1cm
-        return target_pos_w, _constant_gripper(num_envs, device, _GRIPPER_CLOSE)
+        if self._pink_stack_target_w is None:
+            self._pink_stack_target_w = pink_cup_pos_w.clone()
+            if self._hand_cup_offset_w is not None:
+                self._pink_stack_target_w += self._hand_cup_offset_w
+            else:
+                self._pink_stack_target_w[:, 2] += _GRASP_Z_OFFSET
+            self._pink_stack_target_w[:, 2] += _RELEASE_Z_OFFSET
+        return self._pink_stack_target_w, _constant_gripper(num_envs, device, _GRIPPER_CLOSE)
+
+    def _phase_release(self, pink_cup_pos_w, num_envs, device):
+        target_pos_w = self._phase_start_pos_w
+        if target_pos_w is None:
+            target_pos_w, _ = self._phase_lower_to_release(pink_cup_pos_w, num_envs, device)
+        return target_pos_w, _constant_gripper(num_envs, device, _GRIPPER_OPEN)
 
     def _phase_lift_away(self, pink_cup_pos_w, num_envs, device):
-        target_pos_w = pink_cup_pos_w.clone()
-        target_pos_w[:, 2] += _LIFT_Z_OFFSET
-        return target_pos_w, _constant_gripper(num_envs, device, _GRIPPER_OPEN)
+        if self._pink_retreat_target_w is None:
+            self._pink_retreat_target_w = pink_cup_pos_w.clone()
+            self._pink_retreat_target_w[:, 2] += _LIFT_Z_OFFSET
+            if self._phase_start_pos_w is not None:
+                self._pink_retreat_target_w[:, :2] = self._phase_start_pos_w[:, :2]
+        return self._pink_retreat_target_w, _constant_gripper(num_envs, device, _GRIPPER_OPEN)
 
     def advance(self) -> None:
         """Advance the scripted timeline."""
@@ -288,12 +342,17 @@ class CupStackingStateMachine(StateMachineBase):
         self._event = 0
         self._initial_ee_pos_w = None
         self._home_start_pos = None
+        self._blue_hover_target_w = None
+        self._blue_grasp_target_w = None
         self._blue_lift_target_w = None
         self._pink_above_target_w = None
         self._pink_stack_target_w = None
         self._pink_retreat_target_w = None
         self._gripper_down_yaw_w = None
         self._gripper_down_yaw_offset_w = None
+        self._motion_phase = -1
+        self._phase_start_pos_w = None
+        self._hand_cup_offset_w = None
 
     # ------------------------------------------------------------------
     def _ee_pos_w(self, robot) -> torch.Tensor:
